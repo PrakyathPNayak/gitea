@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html>
+	<head>
+		<title>Links for {{.PackageName}}</title>
+	</head>
+	<body>
+		{{- /* PEP 503 – Simple Repository API: https://peps.python.org/pep-0503/ */ -}}
+		<h1>Links for {{.PackageName}}</h1>
+		{{range $file := .PackageFiles}}
+			<a href="{{$.RegistryURL}}/files/{{$.PackageLowerName}}/{{$file.Version}}/{{$file.Filename}}#sha256={{$file.HashSHA256}}"{{if $file.RequiresPython}} data-requires-python="{{$file.RequiresPython}}"{{end}}{{if $file.Yanked}} data-yanked="{{$file.YankedReason}}"{{end}}>{{$file.Filename}}</a><br>
+		{{end}}
+	</body>
+</html>

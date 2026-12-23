@@ -6,9 +6,21 @@ package setting
 import (
 	"fmt"
 	"math"
+	"net/url"
+	"strings"
+	"time"
 
 	"gitea.dev/modules/util"
 )
+
+// PackagesProxy makes the registry of an owner a read-only cache of another registry
+type PackagesProxy struct {
+	Name     string
+	Type     string
+	Owner    string
+	URL      string
+	IndexTTL time.Duration
+}
 
 // Package registry settings
 var (
@@ -48,6 +60,8 @@ var (
 
 		DefaultRPMSignEnabled     bool
 		RetainMavenSnapshotBuilds int
+
+		Proxies []*PackagesProxy `ini:"-"`
 	}{
 		Enabled:               true,
 		LimitTotalOwnerCount:  -1,
@@ -56,6 +70,11 @@ var (
 )
 
 func loadPackagesFrom(rootCfg ConfigProvider) (err error) {
+	Packages.Proxies, err = loadPackagesProxies(rootCfg)
+	if err != nil {
+		return err
+	}
+
 	sec, _ := rootCfg.GetSection("packages")
 	if sec == nil {
 		Packages.Storage, err = getStorage(rootCfg, "packages", "", nil)
@@ -99,6 +118,29 @@ func loadPackagesFrom(rootCfg ConfigProvider) (err error) {
 	Packages.DefaultRPMSignEnabled = sec.Key("DEFAULT_RPM_SIGN_ENABLED").MustBool(false)
 	Packages.RetainMavenSnapshotBuilds = sec.Key("RETAIN_MAVEN_SNAPSHOT_BUILDS").MustInt(-1)
 	return nil
+}
+
+func loadPackagesProxies(rootCfg ConfigProvider) (proxies []*PackagesProxy, err error) {
+	for _, sec := range rootCfg.Section("packages.proxy").ChildSections() {
+		p := &PackagesProxy{
+			Name:     strings.TrimPrefix(sec.Name(), "packages.proxy."),
+			Type:     sec.Key("TYPE").String(),
+			Owner:    sec.Key("OWNER").String(),
+			URL:      strings.TrimSuffix(sec.Key("URL").String(), "/") + "/",
+			IndexTTL: sec.Key("INDEX_TTL").MustDuration(10 * time.Minute),
+		}
+		if p.Type != "pypi" {
+			return nil, fmt.Errorf("[%s] TYPE %q is not supported, use pypi", sec.Name(), p.Type)
+		}
+		if p.Owner == "" {
+			return nil, fmt.Errorf("[%s] OWNER is required", sec.Name())
+		}
+		if u, err := url.Parse(p.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("[%s] URL must be an http or https URL", sec.Name())
+		}
+		proxies = append(proxies, p)
+	}
+	return proxies, nil
 }
 
 func mustBytes(section ConfigSection, key string) int64 {

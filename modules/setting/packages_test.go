@@ -5,8 +5,12 @@ package setting
 
 import (
 	"testing"
+	"time"
+
+	"gitea.dev/modules/test"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMustBytes(t *testing.T) {
@@ -125,4 +129,23 @@ SERVE_DIRECT = true
 		assert.Equal(t, testcase.basePath, storage.S3Config.BasePath)
 		assert.True(t, storage.S3Config.ServeDirect)
 	}
+}
+
+func TestLoadPackagesProxies(t *testing.T) {
+	defer test.MockVariableValue(&Packages)()
+
+	load := func(ini string) error {
+		cfg, err := NewConfigProviderFromData(ini)
+		require.NoError(t, err)
+		return loadPackagesFrom(cfg)
+	}
+
+	require.NoError(t, load("[packages.proxy.main]\nTYPE = pypi\nOWNER = mirror\nURL = https://pypi.org/simple"))
+	assert.Equal(t, []*PackagesProxy{
+		{Name: "main", Type: "pypi", Owner: "mirror", URL: "https://pypi.org/simple/", IndexTTL: 10 * time.Minute},
+	}, Packages.Proxies)
+
+	assert.ErrorContains(t, load("[packages.proxy.main]\nTYPE = npm\nOWNER = mirror\nURL = https://example.com"), "is not supported")
+	assert.ErrorContains(t, load("[packages.proxy.main]\nTYPE = pypi\nURL = https://example.com"), "OWNER is required")
+	assert.ErrorContains(t, load("[packages.proxy.main]\nTYPE = pypi\nOWNER = mirror\nURL = ftp://example.com"), "URL must be")
 }

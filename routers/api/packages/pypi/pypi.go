@@ -5,7 +5,9 @@ package pypi
 
 import (
 	"cmp"
+	std_ctx "context"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -16,12 +18,16 @@ import (
 
 	packages_model "gitea.dev/models/packages"
 	"gitea.dev/modules/httplib"
+	"gitea.dev/modules/log"
 	packages_module "gitea.dev/modules/packages"
 	pypi_module "gitea.dev/modules/packages/pypi"
+	"gitea.dev/modules/setting"
+	"gitea.dev/modules/util"
 	"gitea.dev/modules/validation"
 	"gitea.dev/routers/api/packages/helper"
 	"gitea.dev/services/context"
 	packages_service "gitea.dev/services/packages"
+	proxy_service "gitea.dev/services/packages/proxy"
 )
 
 // https://peps.python.org/pep-0426/#name
@@ -54,12 +60,34 @@ func apiError(ctx *context.Context, status int, obj any) {
 func PackageMetadata(ctx *context.Context) {
 	packageName := normalizer.Replace(ctx.PathParam("id"))
 
+	ctx.Data["RegistryURL"] = httplib.GuessCurrentAppURL(ctx) + "api/packages/" + ctx.Package.Owner.Name + "/pypi"
+
+	upstreamUnavailable := false
+	if upstream := proxy_service.Find(ctx.Package.Owner, packages_model.TypePyPI); upstream != nil {
+		files, err := proxy_service.ListPyPIFiles(ctx, upstream, packageName)
+		if err == nil {
+			ctx.Data["PackageName"] = packageName
+			ctx.Data["PackageLowerName"] = strings.ToLower(packageName)
+			ctx.Data["PackageFiles"] = files
+			ctx.HTML(http.StatusOK, "api/packages/pypi/simple_proxy")
+			return
+		}
+		// list the stored files instead, also if the package was removed from upstream
+		if upstreamUnavailable = !errors.Is(err, util.ErrNotExist); upstreamUnavailable {
+			log.Warn("Package proxy %q is unavailable: %v", upstream.Name, err)
+		}
+	}
+
 	pvs, err := packages_model.GetVersionsByPackageName(ctx, ctx.Package.Owner.ID, packages_model.TypePyPI, packageName)
 	if err != nil {
 		apiError(ctx, http.StatusInternalServerError, err)
 		return
 	}
 	if len(pvs) == 0 {
+		if upstreamUnavailable {
+			apiError(ctx, http.StatusBadGateway, "the upstream registry is unavailable")
+			return
+		}
 		apiError(ctx, http.StatusNotFound, err)
 		return
 	}
@@ -75,7 +103,6 @@ func PackageMetadata(ctx *context.Context) {
 		return strings.Compare(pds[i].Version.Version, pds[j].Version.Version) < 0
 	})
 
-	ctx.Data["RegistryURL"] = httplib.GuessCurrentAppURL(ctx) + "api/packages/" + ctx.Package.Owner.Name + "/pypi"
 	ctx.Data["PackageDescriptor"] = pds[0]
 	ctx.Data["PackageDescriptors"] = pds
 	ctx.HTML(http.StatusOK, "api/packages/pypi/simple")
@@ -100,6 +127,12 @@ func DownloadPackageFile(ctx *context.Context) {
 		},
 		ctx.Req.Method,
 	)
+	if errors.Is(err, util.ErrNotExist) {
+		if upstream := proxy_service.Find(ctx.Package.Owner, packages_model.TypePyPI); upstream != nil {
+			downloadFromUpstream(ctx, upstream, packageName, packageVersion, filename)
+			return
+		}
+	}
 	if err != nil {
 		apiError(ctx, helper.PackageErrorStatus(err), err)
 		return
@@ -108,8 +141,37 @@ func DownloadPackageFile(ctx *context.Context) {
 	helper.ServePackageFile(ctx, s, u, pf)
 }
 
+// downloadFromUpstream sends the file while it is downloaded, a client could time out if it had to wait for a large file
+func downloadFromUpstream(ctx *context.Context, upstream *setting.PackagesProxy, packageName, packageVersion, filename string) {
+	file, err := proxy_service.OpenPyPIFile(ctx, upstream, packageName, packageVersion, filename)
+	if errors.Is(err, util.ErrNotExist) {
+		apiError(ctx, http.StatusNotFound, err)
+		return
+	} else if err != nil {
+		log.Error("Package proxy %q failed to open %s: %v", upstream.Name, filename, err)
+		apiError(ctx, http.StatusBadGateway, "the upstream registry is unavailable")
+		return
+	}
+	defer file.Close()
+
+	ctx.SetServeHeaders(context.ServeHeaderOptions{Filename: filename, ContentLength: file.Size()})
+	// the client may disconnect as soon as it got all bytes
+	if err := file.SendAndStore(std_ctx.WithoutCancel(ctx), ctx.Resp, ctx.Package.Owner); err != nil {
+		log.Error("Package proxy %q failed to provide %s: %v", upstream.Name, filename, err)
+		if ctx.Resp.WrittenStatus() == 0 {
+			ctx.Resp.Header().Del("Content-Length")
+			apiError(ctx, http.StatusBadGateway, "the upstream registry is unavailable")
+		}
+	}
+}
+
 // UploadPackageFile adds a file to the package. If the package does not exist, it gets created.
 func UploadPackageFile(ctx *context.Context) {
+	if upstream := proxy_service.Find(ctx.Package.Owner, packages_model.TypePyPI); upstream != nil {
+		apiError(ctx, http.StatusForbidden, "this registry is a read-only proxy")
+		return
+	}
+
 	file, fileHeader, err := ctx.Req.FormFile("content")
 	if err != nil {
 		apiError(ctx, http.StatusBadRequest, err)
